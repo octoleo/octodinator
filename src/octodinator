@@ -8,7 +8,7 @@ PROGRAM_V="1.0"
 # PROGRAM_URL="https://git.vdm.dev/octoleo/${PROGRAM_CODE}"
 
 # Ensure required tools are installed
-for cmd in jq mkdir rm find date curl; do
+for cmd in jq mkdir rm find date curl flock; do
 	command -v "$cmd" >/dev/null 2>&1 || {
 		echo >&2 "[error] We require $cmd for $PROGRAM_NAME v${PROGRAM_VERSION} to work, but it's not installed. Aborting."
 		exit 1
@@ -34,25 +34,25 @@ done
 	}
 
 	function count_files() {
-		find "$LOCK_DIR" -type f 2>/dev/null | wc -l
+		find "$LOCK_DIR" -maxdepth 1 -type f -name '*.lock' 2>/dev/null | wc -l
 	}
 
 	function start_program() {
 		local id="$1"
 		local file="$LOCK_DIR/${id}.lock"
 
-		mkdir -p "$LOCK_DIR"
+		[[ ! -f "$file" ]] || return 0
 
 		if [[ $(count_files) -eq 0 ]]; then
 			_echo "[info] No active programs detected, running init command..."
 			if [[ -n "$INIT_COMMAND" ]]; then
-				eval "$INIT_COMMAND" || _echo "[warn] Init command failed!"
+				(eval "$INIT_COMMAND") 9>&- || return 1
 			else
 				_echo "[warn] No init command defined!"
 			fi
 		fi
 
-		touch "$file"
+		touch -- "$file" || return 1
 		_echo "[info] Started: $id (marker created)"
 	}
 
@@ -60,33 +60,30 @@ done
 		local id="$1"
 		local file="$LOCK_DIR/${id}.lock"
 
-		if [[ -f "$file" ]]; then
-			rm -f "$file"
-			_echo "[info] Stopped: $id (marker removed)"
-		else
-			_echo "[warn] No marker found for $id"
+		[[ -f "$file" ]] || return 0
+		if [[ $(count_files) -eq 1 && -n "$CLEANUP_COMMAND" ]]; then
+			(eval "$CLEANUP_COMMAND") 9>&- || return 1
 		fi
-
-		if [[ $(count_files) -eq 0 ]]; then
-			_echo "[info] Last program finished, running cleanup command..."
-			if [[ -n "$CLEANUP_COMMAND" ]]; then
-				eval "$CLEANUP_COMMAND" || _echo "[warn] Cleanup command failed!"
-			else
-				_echo "[warn] No cleanup command defined!"
-			fi
-		fi
+		rm -f -- "$file" || return 1
+		_echo "[info] Stopped: $id (marker removed)"
 	}
 
 	function load_config() {
 		if [[ -n "$CONFIG_FILE" && -f "$CONFIG_FILE" ]]; then
 			_echo "[info] Loading configuration from $CONFIG_FILE..."
-			LOCK_DIR=$(jq -r '.lock_dir // empty' "$CONFIG_FILE" || echo "$LOCK_DIR")
+			local configured_lock_dir
+			configured_lock_dir=$(jq -r '.lock_dir // empty' "$CONFIG_FILE") || return 1
+			LOCK_DIR="${configured_lock_dir:-$LOCK_DIR}"
 			INIT_COMMAND=$(jq -r '.init_command // empty' "$CONFIG_FILE" || echo "")
 			CLEANUP_COMMAND=$(jq -r '.cleanup_command // empty' "$CONFIG_FILE" || echo "")
 		fi
 	}
 
 	function runUninstall() {
+		if [[ $0 -ef /usr/bin/octodinator ]] && dpkg-query -S /usr/bin/octodinator >/dev/null 2>&1; then
+			echo >&2 'This installation is managed by APT. Use apt to upgrade or remove octodinator.'
+			exit 1
+		fi
 		if [ -f "/usr/local/bin/${PROGRAM_CODE}" ]; then
 			sudo rm -f "/usr/local/bin/${PROGRAM_CODE}"
 			echo "[info] ${PROGRAM_NAME} v${PROGRAM_VERSION} has been completely uninstalled."
@@ -97,6 +94,10 @@ done
 	}
 
 	function runUpdate() {
+		if [[ $0 -ef /usr/bin/octodinator ]] && dpkg-query -S /usr/bin/octodinator >/dev/null 2>&1; then
+			echo >&2 'This installation is managed by APT. Use apt to upgrade or remove octodinator.'
+			exit 1
+		fi
 		if [ -f "/usr/local/bin/${PROGRAM_CODE}" ]; then
 			sudo mv "/usr/local/bin/${PROGRAM_CODE}" "/usr/local/bin/${PROGRAM_CODE}.bak"
 		fi
@@ -157,14 +158,24 @@ EOF
 	done
 
 	# Load config file if available
-	load_config
+	load_config || exit 1
 
 	# Validate input
-	if [[ -z "$ACTION" || -z "$PROGRAM_NAME_ID" ]]; then
+	if [[ -z "$ACTION" || ! "$PROGRAM_NAME_ID" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]; then
 		echo >&2 "[error] You must specify 'start|stop <id>'"
 		show_help
 		exit 1
 	fi
+
+	# Serialize the active-set transition, including its hook.
+	umask 077
+	mkdir -p -- "$LOCK_DIR" || exit 1
+	[[ -d "$LOCK_DIR" && -O "$LOCK_DIR" && ! -L "$LOCK_DIR" ]] || {
+		echo >&2 "[error] Lock directory must be owned by the current user."
+		exit 1
+	}
+	exec 9>>"$LOCK_DIR/.octodinator-guard" || exit 1
+	flock -x 9 || exit 1
 
 	# === Main Execution ===
 	case "$ACTION" in
@@ -175,4 +186,3 @@ EOF
 )
 
 exit 0
-

@@ -138,3 +138,24 @@ init runs **once at the first start**, cleanup runs **once at the very end**.
 @copyright  Copyright (C) 2025 Llewellyn van der Merwe. All rights reserved.
 @license    GNU General Public License version 2; see LICENSE.txt
 ```
+
+## Ubuntu packages
+
+The [OctoLeo package feed](https://get.vastdevelopmentmethod.com/assets/install.html?owner=octoleo)
+serves stable releases for Ubuntu 24.04 (Noble) and 26.04 (Resolute) on AMD64.
+From a trusted checkout, run the feed setup once. It verifies the registry key
+against [.github/vdm-apt-fingerprint](.github/vdm-apt-fingerprint) and configures APT's `Signed-By` keyring.
+
+```bash
+sudo bash scripts/configure-vdm-apt.sh
+sudo apt update
+apt-cache policy octodinator
+sudo apt install octodinator
+sudo apt install --only-upgrade octodinator
+sudo apt remove octodinator
+```
+
+An active ID persists across invocations. If its caller exits before issuing
+`stop`, run `stop <id>` with the same lock directory and cleanup configuration
+after confirming the caller has exited. The final marker is kept when cleanup
+fails so a later call can retry.
